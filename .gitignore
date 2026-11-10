@@ -10,20 +10,13 @@ __pycache__/
 *.pem
 *.key
 
-# Downloaded datasets
-data/raw/
-
-# Recomputable local caches and fitted estimators
+# Downloaded data, trained models and reproducible experiment outputs
 .cache/
+data/
+results/
+output/
 models/
 tmp/
-results/experiments/
 
-# Expanded datasets are published on Hugging Face
-data/multisource/
-data/multisource_v3/
-output/huggingface/
-results/multisource/*/leaf*_predictions.parquet
-results/multisource/*/leaf*_metrics.csv
-results/multisource/*/leaf*.json
-results/multisource/*/test_predictions.parquet
+# Local course instructions
+*.docx

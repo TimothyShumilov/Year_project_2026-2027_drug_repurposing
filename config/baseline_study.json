@@ -1,0 +1,32 @@
+{
+  "version": 4,
+  "data_policy": "Full-structure identities and per-form labels; selected component only an experimental feature representation.",
+  "seeds": [42, 43, 44],
+  "final_seed": 42,
+  "parallel_targets": 6,
+  "selection": "Minimum target-macro validation MAE averaged over three RF seeds; all sources, one common cohort. Exact ties use candidate name. Test is not used for selection.",
+  "test_status": "Previously examined in exploratory experiments; not a new blind holdout.",
+  "fingerprint": {"radius": 2, "n_bits": 2048, "include_chirality": true},
+  "rf_parameters": {"n_estimators": 100, "min_samples_leaf": 1, "max_features": "sqrt"},
+  "descriptor_names": ["molecular_weight", "logp", "tpsa", "hbd", "hba", "rotatable_bonds", "rings", "heavy_atoms"],
+  "variants": {
+    "RF_full": {"representation": "full", "descriptors": false},
+    "RF_parent": {"representation": "parent", "descriptors": false},
+    "RF_full_descriptors": {"representation": "full", "descriptors": true},
+    "RF_full_radius1": {"representation": "full", "descriptors": false, "radius": 1},
+    "RF_full_radius3": {"representation": "full", "descriptors": false, "radius": 3},
+    "RF_full_descriptors_radius1": {"representation": "full", "descriptors": true, "radius": 1},
+    "RF_full_descriptors_radius3": {"representation": "full", "descriptors": true, "radius": 3},
+    "RF_full_bits1024": {"representation": "full", "descriptors": false, "n_bits": 1024, "max_features": 45},
+    "RF_full_bits4096": {"representation": "full", "descriptors": false, "n_bits": 4096, "max_features": 45},
+    "RF_full_descriptors_bits1024": {"representation": "full", "descriptors": true, "n_bits": 1024, "max_features": 45},
+    "RF_full_descriptors_bits4096": {"representation": "full", "descriptors": true, "n_bits": 4096, "max_features": 45},
+    "RF_parent_descriptors": {"representation": "parent", "descriptors": true},
+    "RF_descriptors_only": {"representation": "full", "descriptors_only": true},
+    "RF_full_counts": {"representation": "full", "counts": true},
+    "RF_full_leaf3": {"representation": "full", "min_samples_leaf": 3},
+    "RF_full_leaf10": {"representation": "full", "min_samples_leaf": 10},
+    "RF_full_dropout": {"representation": "full", "dropout": 0.05}
+  },
+  "heuristics": ["Mean", "Median", "Tanimoto_1NN", "Tanimoto_5NN"]
+}

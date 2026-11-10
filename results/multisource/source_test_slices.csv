@@ -1,4 +1,0 @@
-endpoint,source,targets,pairs,macro_MAE,micro_MAE,scope
-pKi,BindingDB,141,6650,0.5545360400818283,0.5015878451580102,source-specific labels on globally held-out scaffolds; not an independent external cohort
-pKi,ChEMBL,156,17320,0.6126956159497399,0.5928766618761199,source-specific labels on globally held-out scaffolds; not an independent external cohort
-pKi,DrugCentral,72,494,0.9085961123087389,0.8388835792669559,source-specific labels on globally held-out scaffolds; not an independent external cohort
