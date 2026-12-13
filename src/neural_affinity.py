@@ -125,6 +125,9 @@ class Architecture:
     loss: str = "mse"
     bit_mask: float = 0.0
     parent_view: float = 0.0
+    depth: int | None = None
+    layer_norm: bool = False
+    head: str = "affine"
 
 
 @dataclass(frozen=True)
@@ -136,42 +139,97 @@ class Training:
     patience: int = 6
     subset_seed: int = 2026
     threads: int = 2
+    device: str = "cpu"
+
+
+def training_device_info(device):
+    device = torch.device(device)
+    if device.type == "cpu":
+        return {"type": "cpu", "precision": "highest"}
+    if device.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError(f"Requested training device {device} is unavailable. Use a CUDA build of PyTorch and an NVIDIA GPU.")
+    properties = torch.cuda.get_device_properties(device)
+    return {"type": "cuda", "name": properties.name, "capability": list(torch.cuda.get_device_capability(device)),
+            "cuda": torch.version.cuda, "precision": "high"}
+
+
+class MixtureHead(nn.Module):
+    """Mix four affine experts using input-dependent gates."""
+
+    def __init__(self, width, outputs, target_specific):
+        super().__init__()
+        self.outputs = outputs
+        self.experts = 4
+        self.scores = nn.Linear(width, outputs * self.experts)
+        self.gates = nn.Linear(width, (outputs if target_specific else 1) * self.experts)
+        self.bias = nn.Parameter(torch.zeros(outputs))
+        nn.init.zeros_(self.scores.bias)
+        nn.init.zeros_(self.gates.weight)
+        nn.init.zeros_(self.gates.bias)
+
+    def forward(self, hidden):
+        scores = self.scores(hidden).reshape(-1, self.outputs, self.experts)
+        weights = self.gates(hidden).reshape(len(hidden), -1, self.experts).softmax(dim=-1)
+        return (scores * weights).sum(dim=-1) + self.bias
 
 
 class MorganMLP(nn.Module):
     def __init__(self, architecture, outputs):
         super().__init__()
         self.input = nn.Linear(2048, architecture.width)
-        self.residual = nn.Linear(architecture.width, architecture.width) if architecture.residual else None
-        self.output = nn.Linear(architecture.width, outputs)
+        depth = architecture.depth if architecture.depth is not None else 1 + int(architecture.residual)
+        if depth < 1:
+            raise ValueError("The MLP must have at least one hidden layer")
+        self.residual = architecture.residual
+        self.hidden = nn.ModuleList(nn.Linear(architecture.width, architecture.width) for _ in range(depth - 1))
+        self.norms = nn.ModuleList(
+            nn.LayerNorm(architecture.width) if architecture.layer_norm else nn.Identity() for _ in self.hidden
+        )
+        if architecture.head == "affine":
+            self.output = nn.Linear(architecture.width, outputs)
+        elif architecture.head in ("shared_mixture", "target_mixture"):
+            self.output = MixtureHead(architecture.width, outputs, architecture.head == "target_mixture")
+        else:
+            raise ValueError(f"Unknown prediction head: {architecture.head}")
 
     def forward(self, inputs):
         hidden = F.relu(self.input(inputs))
-        if self.residual is not None:
-            hidden = hidden + F.relu(self.residual(hidden))
+        for layer, normalize in zip(self.hidden, self.norms):
+            update = F.relu(layer(normalize(hidden)))
+            hidden = hidden + update if self.residual else update
         return self.output(hidden)
 
 
-def batch_features(data, molecules, architecture, augmentation=None):
-    source = data.counts if architecture.input_kind == "counts" else data.full
-    inputs = source[molecules].astype(np.float32)
-    if augmentation is not None and architecture.parent_view:
-        use_parent = (torch.rand(len(molecules), generator=augmentation) < architecture.parent_view).numpy()
-        inputs[use_parent] = data.parent[molecules[use_parent]]
-    features = torch.from_numpy(inputs)
-    if augmentation is not None and architecture.bit_mask:
-        features.mul_(torch.rand(features.shape, generator=augmentation) >= architecture.bit_mask)
-    return features
+class FingerprintBatches:
+    def __init__(self, data, architecture, device):
+        self.architecture = architecture
+        if architecture.input_kind == "counts":
+            self.source = torch.as_tensor(data.counts, device=device, dtype=torch.float32)
+        else:
+            self.source = torch.as_tensor(data.full, device=device)
+        self.parent = torch.as_tensor(data.parent, device=device) if architecture.parent_view else None
+
+    def take(self, molecules, augmentation=None):
+        features = self.source[molecules].float()
+        if augmentation is None:
+            return features
+        view_generator, mask_generator = augmentation
+        if self.parent is not None:
+            use_parent = torch.rand(len(molecules), device=features.device, generator=view_generator)
+            features = torch.where(use_parent[:, None] < self.architecture.parent_view,
+                                   self.parent[molecules].float(), features)
+        if self.architecture.bit_mask:
+            random = torch.rand(features.shape, device=features.device, generator=mask_generator)
+            features.mul_(random >= self.architecture.bit_mask)
+        return features
 
 
 @torch.inference_mode()
-def predict(model, data, part, architecture, batch_size):
+def predict(model, data, part, features, batch_size):
     model.eval()
     split = data.splits[part]
-    matrix = torch.cat([
-        model(batch_features(data, split.molecules[start:start + batch_size], architecture))
-        for start in range(0, len(split.molecules), batch_size)
-    ]).numpy()
+    molecules = torch.as_tensor(split.molecules, device=features.source.device)
+    matrix = torch.cat([model(features.take(batch)) for batch in molecules.split(batch_size)]).cpu().numpy()
     return matrix[split.molecule_index, split.target_index]
 
 
@@ -199,34 +257,39 @@ def train_subset(data, fraction, subset_seed):
 
 
 def fit(cache, architecture, training, seed, fraction):
+    device = torch.device(training.device)
+    hardware = training_device_info(device)
+    torch.set_float32_matmul_precision(hardware["precision"])
     torch.set_num_threads(training.threads)
     torch.manual_seed(seed)
     shuffle = torch.Generator().manual_seed(seed)
-    augmentation = torch.Generator().manual_seed(seed + 50000)
+    augmentation = (torch.Generator(device=device).manual_seed(seed + 50000),
+                    torch.Generator(device=device).manual_seed(seed + 60000))
     data = load_benchmark(cache)
+    features = FingerprintBatches(data, architecture, device)
     subset = train_subset(data, fraction, training.subset_seed)
-    molecules = data.splits["train"].molecules[subset]
+    molecules = torch.as_tensor(data.splits["train"].molecules[subset], device=device)
     labels = data.train_values[subset]
     observed = np.isfinite(labels)
     counts = observed.sum(axis=0)
     if np.any(counts == 0):
         raise ValueError(f"Train fraction {fraction} leaves at least one target without an observation")
     total = int(observed.sum())
-    weights = torch.from_numpy((observed * (total / (len(counts) * counts))).astype(np.float32))
-    targets = torch.from_numpy(np.nan_to_num(labels))
+    weights = torch.as_tensor(observed * (total / (len(counts) * counts)), device=device, dtype=torch.float32)
+    targets = torch.as_tensor(np.nan_to_num(labels), device=device)
     model = MorganMLP(architecture, len(data.target_ids))
     with torch.no_grad():
         model.output.bias.copy_(torch.from_numpy(np.nanmean(labels, axis=0)))
+    model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=training.learning_rate, weight_decay=training.weight_decay)
     history = []
     best_error = float("inf")
     best_epoch = 0
     for epoch in range(1, training.max_epochs + 1):
         model.train()
-        order = torch.randperm(len(molecules), generator=shuffle)
+        order = torch.randperm(len(molecules), generator=shuffle).to(device)
         for indexes in order.split(training.batch_size):
-            features = batch_features(data, molecules[indexes.numpy()], architecture, augmentation)
-            prediction = model(features)
+            prediction = model(features.take(molecules[indexes], augmentation))
             reference = targets[indexes]
             error = (prediction - reference).square() if architecture.loss == "mse" else F.huber_loss(
                 prediction, reference, reduction="none", delta=1.0,
@@ -235,7 +298,7 @@ def fit(cache, architecture, training, seed, fraction):
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-        values = predict(model, data, "validation", architecture, training.batch_size)
+        values = predict(model, data, "validation", features, training.batch_size)
         validation = score(values, data.splits["validation"])
         error = validation["macro_MAE"]
         history.append(error)
@@ -247,11 +310,13 @@ def fit(cache, architecture, training, seed, fraction):
         if epoch - best_epoch >= training.patience:
             break
     return {
-        "weights": best_weights,
+        "weights": {key: value.cpu() for key, value in best_weights.items()},
         "architecture": asdict(architecture),
         "target_ids": data.target_ids,
         "dataset_revision": REVISION,
         "training": asdict(training),
+        "hardware": hardware,
+        "parameters": sum(parameter.numel() for parameter in model.parameters()),
         "seed": seed,
         "fraction": fraction,
         "train_molecules": len(molecules),
@@ -263,9 +328,10 @@ def fit(cache, architecture, training, seed, fraction):
     }
 
 
-def _cached_trial(cache, output, name, architecture, training, seed, fraction, source_hash):
+def _cached_trial(cache, output, name, architecture, training, seed, fraction, source_hash, hardware):
     spec = {"dataset": REVISION, "source": source_hash, "torch": str(torch.__version__),
             "numpy": np.__version__, "architecture": asdict(architecture), "training": asdict(training),
+            "hardware": hardware,
             "seed": seed, "fraction": fraction}
     token = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:20]
     path = output / f"{name}-{seed}-{token}.pt"
@@ -279,29 +345,42 @@ def _cached_trial(cache, output, name, architecture, training, seed, fraction, s
         finally:
             temporary.unlink(missing_ok=True)
     else:
-        result = torch.load(path, weights_only=True)
+        result = torch.load(path, map_location="cpu", weights_only=True)
     return {"name": name, "seed": seed, "fraction": fraction, "checkpoint": str(path),
             "best_epoch": result["best_epoch"], "epochs_run": result["epochs_run"],
             "train_molecules": result["train_molecules"], "train_pairs": result["train_pairs"],
+            "parameters": result["parameters"], "device": hardware.get("name", hardware["type"]),
             **result["validation"]}
 
 
 def run_trials(cache, output, trials, training, seeds, jobs=1):
+    hardware = training_device_info(training.device)
+    if hardware["type"] == "cuda" and jobs != 1:
+        raise ValueError("Run CUDA trials sequentially on the selected GPU")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     source_hash = sha256(Path(__file__))
-    planned = [delayed(_cached_trial)(Path(cache), output, name, setup, training, seed, fraction, source_hash)
+    planned = [delayed(_cached_trial)(Path(cache), output, name, setup, training, seed, fraction, source_hash, hardware)
                for name, setup, fraction in trials for seed in seeds]
     return pd.DataFrame(Parallel(n_jobs=jobs)(planned))
 
 
-def evaluate_checkpoint(path, data, part):
-    record = torch.load(path, weights_only=True)
+def evaluate_checkpoint(path, data, part, device=None):
+    record = torch.load(path, map_location="cpu", weights_only=True)
     if record["dataset_revision"] != REVISION or record["target_ids"] != data.target_ids:
         raise ValueError("Checkpoint does not match the benchmark target order")
     architecture = Architecture(**record["architecture"])
+    device = torch.device(device or record["training"].get("device", "cpu"))
+    hardware = training_device_info(device)
+    torch.set_float32_matmul_precision(hardware["precision"])
     model = MorganMLP(architecture, len(data.target_ids))
-    model.load_state_dict(record["weights"], strict=True)
+    weights = record["weights"]
+    if "residual.weight" in weights:
+        weights = {key.replace("residual.", "hidden.0.", 1) if key.startswith("residual.") else key: value
+                   for key, value in weights.items()}
+    model.load_state_dict(weights, strict=True)
+    model.to(device)
     torch.set_num_threads(record["training"]["threads"])
-    values = predict(model, data, part, architecture, record["training"]["batch_size"])
+    features = FingerprintBatches(data, architecture, device)
+    values = predict(model, data, part, features, record["training"]["batch_size"])
     return values, score(values, data.splits[part])
