@@ -20,3 +20,5 @@ tmp/
 
 # Local course instructions
 *.docx
+
+.pytest_cache/
